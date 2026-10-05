@@ -3,11 +3,15 @@
 # Prerequisite: prepared and mapped data under ./data/processed/:
 #   docker compose -f docker-compose-annals-prepare.yml up --build
 #
-# Prerequisite: FROST Server stack running on network annals-frost-net:
+# To ingest into the local FROST stack, start it first so this service can
+# reach it by its container name over the annals-frost-net network:
 #   docker compose -f docker-compose-frost.yml up -d
-#
-# Run the ingestor:
 #   docker compose -f docker-compose-annals-frost-ingestor.yml up --build
+#
+# To ingest into a remote FROST server instead, no local stack is needed;
+# just point FROST_BASE_URL at it:
+#   FROST_BASE_URL=https://my-frost.example.com/FROST-Server/v1.1/ \
+#     docker compose -f docker-compose-annals-frost-ingestor.yml up --build
 #
 # Note: entrypoint is overridden to skip Hub download / full-pipeline defaults;
 # this service uploads already prepared+mapped data from the ./data volume.
@@ -40,4 +44,4 @@ services:
 
 networks:
   annals-frost-net:
-    external: true
+    name: annals-frost-net

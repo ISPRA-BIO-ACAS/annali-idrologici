@@ -73,11 +73,19 @@ mvn -q exec:java -Dexec.mainClass="eu.flora.essi.frost.STAEndpointStats" \
 
 Optional flags: `--skip-observations-count`, `--skip-observations-per-datastream`, `--no-log-requests`. More detail is in [`ingestor-frost/README.md`](ingestor-frost/README.md).
 
-To ingest into a **different** FROST server, set `FROST_BASE_URL` to that server's SensorThings root (it must include `/FROST-Server/v1.1/`):
+To ingest into a **different** (remote) FROST server, no local FROST stack is needed — just set `FROST_BASE_URL` to that server's SensorThings root (it must include `/FROST-Server/v1.1/`):
 
 ```bash
 FROST_BASE_URL=https://my-frost.example.com/FROST-Server/v1.1/ \
 docker compose -f docker-compose-annals-frost-ingestor.yml up --build
+```
+
+To run this in the background and keep its output in a log file:
+
+```bash
+FROST_BASE_URL=https://my-frost.example.com/FROST-Server/v1.1/ \
+nohup docker compose -f docker-compose-annals-frost-ingestor.yml up --build > ingestor.log 2>&1 &
+disown
 ```
 
 To reset the database and start fresh:
