@@ -40,5 +40,18 @@ public enum ObservationUploadStrategy {
      * Use deterministic IDs based on datastream ID and phenomenonTime.
      * Re-uploading an observation that already has that {@code @iot.id} is treated as success.
      */
-    DETERMINISTIC_ID
+    DETERMINISTIC_ID,
+
+    /**
+     * Overwrite in place, without deleting anything, so data stays available during the run.
+     * Uses deterministic IDs like {@link #DETERMINISTIC_ID}, and additionally:
+     * <ul>
+     * <li>Things, Locations, Datastreams, Sensors and ObservedProperties that already exist are PATCHed
+     * with the local metadata;</li>
+     * <li>for each batch file, observations missing on the server are inserted, observations whose
+     * values differ are PATCHed, and identical observations are left untouched.</li>
+     * </ul>
+     * Entities that exist on the server but are no longer in the STA folder are not removed.
+     */
+    OVERWRITE
 }

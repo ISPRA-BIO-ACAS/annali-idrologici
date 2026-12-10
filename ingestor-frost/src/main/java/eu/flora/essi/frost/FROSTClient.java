@@ -38,8 +38,12 @@ import java.nio.file.Path;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.time.Instant;
+import java.math.BigDecimal;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -1761,6 +1765,212 @@ public class FROSTClient {
 	if (countBefore != null) {
 	    verifyObservationsInserted(datastreamId, datastreamLabel, batchFileName, countBefore, expectedRequestCount,
 		    observationIds);
+	}
+    }
+
+    /** Outcome of {@link #upsertBatchFile}: how many observations were inserted, updated or already identical. */
+    public static final class UpsertResult {
+	public final int inserted;
+	public final int updated;
+	public final int unchanged;
+
+	UpsertResult(int inserted, int updated, int unchanged) {
+	    this.inserted = inserted;
+	    this.updated = updated;
+	    this.unchanged = unchanged;
+	}
+    }
+
+    /** Observation fields compared, and overwritten, by {@link #upsertBatchFile}. */
+    private static final String[] UPSERT_OBSERVATION_FIELDS = { "result", "phenomenonTime", "resultTime", "validTime",
+	    "resultQuality", "parameters" };
+
+    /** Optional observation fields set to {@code null} on update when the local observation no longer has them. */
+    private static final String[] UPSERT_NULLABLE_FIELDS = { "resultTime", "validTime", "resultQuality", "parameters" };
+
+    /**
+     * Insert-or-overwrite the observations of a pre-serialized {@code $batch} file.
+     * <p>
+     * Every observation in the file must carry a deterministic {@code @iot.id}. Observations missing on
+     * the server are POSTed (and verified like {@link #postBatchFile}), observations whose values differ are
+     * PATCHed in place, and identical observations are skipped. Nothing is deleted, so the data stays
+     * available while it is being overwritten.
+     * <p>
+     * Files without {@code @iot.id} on every observation fall back to {@link #postBatchFile}.
+     */
+    public UpsertResult upsertBatchFile(Path batchFile, Long datastreamId, String datastreamLabel, String batchFileName)
+	    throws IOException, InterruptedException {
+	JSONObject batch = new JSONObject(Files.readString(batchFile, StandardCharsets.UTF_8));
+	JSONArray requests = batch.optJSONArray("requests");
+	if (requests == null || requests.isEmpty()) {
+	    return new UpsertResult(0, 0, 0);
+	}
+	List<Long> observationIds = observationIdsFromBatch(batch);
+	if (observationIds.isEmpty()) {
+	    postBatchFile(batchFile, datastreamId, requests.length(), datastreamLabel, batchFileName);
+	    return new UpsertResult(requests.length(), 0, 0);
+	}
+
+	Map<Long, JSONObject> existing = getObservationsById(observationIds);
+
+	JSONArray inserts = new JSONArray();
+	List<Long> insertIds = new ArrayList<>();
+	JSONArray updates = new JSONArray();
+	int unchanged = 0;
+	for (int i = 0; i < requests.length(); i++) {
+	    JSONObject request = requests.getJSONObject(i);
+	    JSONObject body = request.getJSONObject("body");
+	    Long id = body.getLong("@iot.id");
+	    JSONObject current = existing.get(id);
+	    if (current == null) {
+		inserts.put(request);
+		insertIds.add(id);
+	    } else if (sameObservation(body, current)) {
+		unchanged++;
+	    } else {
+		updates.put(new JSONObject()
+			.put("id", request.optString("id", String.valueOf(i)))
+			.put("method", "patch")
+			.put("url", "Observations(" + id + ")")
+			.put("body", observationPatchBody(body)));
+	    }
+	}
+
+	if (!inserts.isEmpty()) {
+	    String body = new JSONObject().put("requests", inserts).toString();
+	    long countBefore = getObservationCountForDatastream(datastreamId);
+	    executeBatchPost(baseUrl + "$batch", body, batchUploadTimeout());
+	    verifyObservationsInserted(datastreamId, datastreamLabel, batchFileName, countBefore, inserts.length(),
+		    insertIds);
+	}
+
+	if (!updates.isEmpty()) {
+	    String body = new JSONObject().put("requests", updates).toString();
+	    JSONObject response = executePostReturningJson(baseUrl + "$batch", body, batchUploadTimeout());
+	    checkBatchResponses(response, updates.length(), "update", datastreamLabel, batchFileName);
+	}
+
+	return new UpsertResult(inserts.length(), updates.length(), unchanged);
+    }
+
+    /** Fetch the comparable fields of the given observations, keyed by id. Missing ids are absent from the map. */
+    private Map<Long, JSONObject> getObservationsById(List<Long> observationIds) throws IOException, InterruptedException {
+	Map<Long, JSONObject> found = new HashMap<>();
+	String select = "id," + String.join(",", UPSERT_OBSERVATION_FIELDS);
+	for (int offset = 0; offset < observationIds.size(); offset += OBSERVATION_ID_FILTER_CHUNK) {
+	    int end = Math.min(offset + OBSERVATION_ID_FILTER_CHUNK, observationIds.size());
+	    StringBuilder filter = new StringBuilder();
+	    for (int i = offset; i < end; i++) {
+		if (i > offset) {
+		    filter.append(" or ");
+		}
+		filter.append("id eq ").append(observationIds.get(i));
+	    }
+	    String url = baseUrl + "Observations?$filter=" + FilterBuilder.urlEncode(filter.toString()) + "&$select="
+		    + select + "&$top=" + (end - offset);
+	    JSONArray values = executeGet(url).optJSONArray("value");
+	    if (values == null) {
+		continue;
+	    }
+	    for (int i = 0; i < values.length(); i++) {
+		JSONObject observation = values.getJSONObject(i);
+		found.put(observation.getLong("@iot.id"), observation);
+	    }
+	}
+	return found;
+    }
+
+    /** PATCH body: the local observation without its id, with dropped optional fields cleared on the server. */
+    private static JSONObject observationPatchBody(JSONObject localBody) {
+	JSONObject patch = new JSONObject(localBody.toString());
+	patch.remove("@iot.id");
+	for (String field : UPSERT_NULLABLE_FIELDS) {
+	    if (!patch.has(field)) {
+		patch.put(field, JSONObject.NULL);
+	    }
+	}
+	return patch;
+    }
+
+    private static boolean sameObservation(JSONObject local, JSONObject server) {
+	for (String field : UPSERT_OBSERVATION_FIELDS) {
+	    Object a = local.opt(field);
+	    Object b = server.opt(field);
+	    boolean timeField = field.endsWith("Time");
+	    if (!(timeField ? sameTime(a, b) : sameValue(a, b))) {
+		return false;
+	    }
+	}
+	return true;
+    }
+
+    private static boolean isNull(Object value) {
+	return value == null || JSONObject.NULL.equals(value);
+    }
+
+    private static boolean sameValue(Object a, Object b) {
+	if (isNull(a) || isNull(b)) {
+	    return isNull(a) && isNull(b);
+	}
+	if (a instanceof Number && b instanceof Number) {
+	    return new BigDecimal(a.toString()).compareTo(new BigDecimal(b.toString())) == 0;
+	}
+	if (a instanceof JSONObject && b instanceof JSONObject) {
+	    return ((JSONObject) a).similar(b);
+	}
+	if (a instanceof JSONArray && b instanceof JSONArray) {
+	    return ((JSONArray) a).similar(b);
+	}
+	return a.toString().equals(b.toString());
+    }
+
+    /** Compare ISO instants or intervals ({@code start/end}) by value, so formatting differences do not count. */
+    private static boolean sameTime(Object a, Object b) {
+	if (isNull(a) || isNull(b)) {
+	    return isNull(a) && isNull(b);
+	}
+	String[] left = a.toString().split("/");
+	String[] right = b.toString().split("/");
+	if (left.length != right.length) {
+	    return false;
+	}
+	for (int i = 0; i < left.length; i++) {
+	    try {
+		if (!Instant.parse(left[i]).equals(Instant.parse(right[i]))) {
+		    return false;
+		}
+	    } catch (DateTimeParseException e) {
+		if (!left[i].equals(right[i])) {
+		    return false;
+		}
+	    }
+	}
+	return true;
+    }
+
+    /** Fail when any request in a JSON {@code $batch} response did not succeed. */
+    private static void checkBatchResponses(JSONObject response, int expected, String action, String datastreamLabel,
+	    String batchFileName) throws IOException {
+	JSONArray responses = response.optJSONArray("responses");
+	if (responses == null) {
+	    throw new IOException("No $batch responses returned for " + expected + " observation " + action + "(s) in "
+		    + batchFileName + " (" + datastreamLabel + ")");
+	}
+	int failed = 0;
+	String firstError = null;
+	for (int i = 0; i < responses.length(); i++) {
+	    JSONObject item = responses.getJSONObject(i);
+	    int status = item.optInt("status", 0);
+	    if (status < 200 || status >= 300) {
+		failed++;
+		if (firstError == null) {
+		    firstError = "status " + status + ": " + item.opt("body");
+		}
+	    }
+	}
+	if (failed > 0 || responses.length() != expected) {
+	    throw new IOException(failed + " of " + expected + " observation " + action + "(s) failed in " + batchFileName
+		    + " (" + datastreamLabel + "), " + responses.length() + " response(s); first error " + firstError);
 	}
     }
 }

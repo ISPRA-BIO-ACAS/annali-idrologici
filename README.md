@@ -50,6 +50,14 @@ Both publication targets use the same prepared CSV files under `data/processed/`
 docker compose -f docker-compose-annals-prepare.yml up --build
 ```
 
+The prepare and ingestor containers run as user/group `1000:1000` by default, so files created under `data/` belong to that host user instead of root. If the user owning `data/` has a different ID, set it in a `.env` file next to the compose files (see `.env.example`):
+
+```bash
+printf 'ANNALS_UID=%s\nANNALS_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+```
+
+Files created as root by earlier runs must be handed over once, otherwise the containers cannot replace them: `sudo chown -R "$(id -u):$(id -g)" data`.
+
 Then you are ready to publish with Docker:
 
 ### FROST Server

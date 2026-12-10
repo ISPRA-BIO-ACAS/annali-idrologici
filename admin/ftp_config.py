@@ -15,4 +15,4 @@ LOCAL_DIR = str(_REPO_ROOT / "data")
 # Download Options
 REMOVE_ZIP_AFTER_EXTRACT = False  # Set to True to delete zip files after extraction
 CHUNK_SIZE = 8192  # FTP download chunk size in bytes
-FORCE_OVERWRITE = True  # Set to True to always overwrite existing files
+FORCE_OVERWRITE = False  # True: download every file, even if unchanged since the last sync

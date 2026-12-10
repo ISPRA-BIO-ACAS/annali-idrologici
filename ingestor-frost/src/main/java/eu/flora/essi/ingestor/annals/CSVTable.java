@@ -29,6 +29,7 @@ import org.apache.commons.csv.CSVRecord;
 public class CSVTable {
 
     private HashMap<String, CSVRecord> map = new HashMap<String, CSVRecord>();
+    private HashMap<String, String> sourceFiles = new HashMap<String, String>();
     private String[] keys;
 
     public HashMap<String, CSVRecord> getMap() {
@@ -75,6 +76,7 @@ public class CSVTable {
 		}
 		superKey = superKey.substring(0, superKey.length() - 1);
 		map.put(superKey, record);
+		sourceFiles.put(superKey, csvFile.getName());
 		total++;
 	    }
 	    if (total == 0) {
@@ -83,6 +85,27 @@ public class CSVTable {
 	    System.out.println("Loaded " + csvFile.getName() + ", total records: " + total);
 	}
 
+    }
+
+    /**
+     * @return the name of the CSV file the record with the given key was loaded from, or null if unknown
+     */
+    public String getSourceFile(String superKey) {
+	return sourceFiles.get(superKey);
+    }
+
+    /**
+     * @return a human readable location of the record (file name and line number), for log and error messages
+     */
+    public String describeLocation(String superKey) {
+	CSVRecord record = map.get(superKey);
+	String file = sourceFiles.get(superKey);
+	String ret = file == null ? "unknown file" : file;
+	if (record != null) {
+	    // record numbers start at 1 for the first data row; the header is line 1 of the file
+	    ret += ", line " + (record.getRecordNumber() + 1) + ": " + String.join(",", record.values());
+	}
+	return ret;
     }
 
     public CSVRecord getRecord(String key) {

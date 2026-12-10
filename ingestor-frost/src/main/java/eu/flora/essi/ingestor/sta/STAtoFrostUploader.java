@@ -35,6 +35,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.json.JSONObject;
@@ -43,6 +44,7 @@ import eu.flora.essi.frost.Datastream;
 import eu.flora.essi.frost.FROSTBatchUploadException;
 import eu.flora.essi.frost.FROSTClient;
 import eu.flora.essi.frost.FROSTServiceUnavailableException;
+import eu.flora.essi.frost.FilterBuilder;
 import eu.flora.essi.frost.Location;
 import eu.flora.essi.frost.Observation;
 import eu.flora.essi.frost.ObservedProperty;
@@ -77,6 +79,10 @@ public final class STAtoFrostUploader {
     private final boolean forceUpload;
     private final int observationUploadParallelism;
     private final boolean uploadVerbose;
+    /** OVERWRITE totals, summed over all datastream upload threads. */
+    private final AtomicLong insertedObservations = new AtomicLong();
+    private final AtomicLong updatedObservations = new AtomicLong();
+    private final AtomicLong unchangedObservations = new AtomicLong();
 
     public STAtoFrostUploader(String frostBaseUrl, Path staRoot) {
         this(frostBaseUrl, staRoot, DEFAULT_MAX_OBSERVATIONS_PER_BATCH, ObservationUploadStrategy.NONE, true, false);
@@ -111,7 +117,8 @@ public final class STAtoFrostUploader {
         this.maxObservationsPerBatch = maxObservationsPerBatch;
         this.uploadStrategy = uploadStrategy != null ? uploadStrategy : ObservationUploadStrategy.NONE;
         this.uploadObservations = uploadObservations;
-        this.forceUpload = forceUpload;
+        // OVERWRITE also refreshes the metadata of entities that already exist on the server
+        this.forceUpload = forceUpload || this.uploadStrategy == ObservationUploadStrategy.OVERWRITE;
         this.observationUploadParallelism = Math.max(1, observationUploadParallelism);
         this.uploadVerbose = uploadVerbose;
     }
@@ -299,6 +306,11 @@ public final class STAtoFrostUploader {
             throw batchFatal;
         }
         
+        if (uploadStrategy == ObservationUploadStrategy.OVERWRITE) {
+            System.out.println("Overwrite totals: " + insertedObservations.get() + " observations inserted, "
+                    + updatedObservations.get() + " updated, " + unchangedObservations.get() + " unchanged.");
+        }
+
         int failed = failedCount.get();
         if (failed > 0) {
             System.err.println("Observation uploads finished with " + failed + " failed datastream(s).");
@@ -429,6 +441,19 @@ public final class STAtoFrostUploader {
             Path batchFile = batchFiles.get(batchIndex);
             Instant batchStart = Instant.now();
             try {
+                if (uploadStrategy == ObservationUploadStrategy.OVERWRITE) {
+                    FROSTClient.UpsertResult result = client.upsertBatchFile(batchFile, task.datastreamId,
+                            task.datastreamIdProp, batchFile.getFileName().toString());
+                    insertedObservations.addAndGet(result.inserted);
+                    updatedObservations.addAndGet(result.updated);
+                    unchangedObservations.addAndGet(result.unchanged);
+                    long batchMs = Duration.between(batchStart, Instant.now()).toMillis();
+                    System.out.println("  Overwrote " + batchFile.getFileName() + " (upload " + (batchIndex + 1) + "/"
+                            + batchFiles.size() + ") for " + task.datastreamIdProp + ": " + result.inserted
+                            + " inserted, " + result.updated + " updated, " + result.unchanged + " unchanged in "
+                            + batchMs + " ms");
+                    continue;
+                }
                 long batchBytes = Files.size(batchFile);
                 int requestCount = countBatchRequests(batchFile);
                 client.postBatchFile(batchFile, task.datastreamId, requestCount, task.datastreamIdProp,
@@ -449,8 +474,9 @@ public final class STAtoFrostUploader {
 
         // Process legacy individual files (backward compatibility - still need to generate IDs)
         if (!legacyFiles.isEmpty()) {
-            boolean useDeterministicIds = uploadStrategy == ObservationUploadStrategy.DELETE_BEFORE_UPLOAD || 
-                                           uploadStrategy == ObservationUploadStrategy.DETERMINISTIC_ID;
+            boolean useDeterministicIds = uploadStrategy == ObservationUploadStrategy.DELETE_BEFORE_UPLOAD ||
+                                           uploadStrategy == ObservationUploadStrategy.DETERMINISTIC_ID ||
+                                           uploadStrategy == ObservationUploadStrategy.OVERWRITE;
             int totalFiles = legacyFiles.size();
             int totalBatches = (totalFiles + maxObservationsPerBatch - 1) / maxObservationsPerBatch;
 
@@ -668,7 +694,10 @@ public final class STAtoFrostUploader {
 
         Long dsId;
         try {
-            PagedResult<Datastream> existingDs = client.getDatastreamsByProperty("datastreamId", datastreamIdProp);
+            // When updating metadata, expand Sensor and ObservedProperty so their ids are known and they can be PATCHed too
+            PagedResult<Datastream> existingDs = forceUpload
+                    ? client.getDatastreams(FilterBuilder.propertyEquals("datastreamId", datastreamIdProp), "Sensor,ObservedProperty")
+                    : client.getDatastreamsByProperty("datastreamId", datastreamIdProp);
             if (!existingDs.getItems().isEmpty()) {
                 Datastream existing = existingDs.getItems().get(0);
                 dsId = existing.getId();

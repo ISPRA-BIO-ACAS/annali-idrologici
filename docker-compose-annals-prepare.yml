@@ -10,6 +10,8 @@
 # raw data is expected already under ./data.
 services:
   annals-prepare:
+    # Run as the host user that owns ./data, so generated files are not owned by root (set ANNALS_UID/ANNALS_GID in .env)
+    user: "${ANNALS_UID:-1000}:${ANNALS_GID:-1000}"
     build:
       context: ./ingestor-frost
       dockerfile: Dockerfile

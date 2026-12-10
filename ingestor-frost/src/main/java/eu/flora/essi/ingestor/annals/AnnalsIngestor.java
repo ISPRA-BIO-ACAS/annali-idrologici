@@ -18,6 +18,7 @@
 package eu.flora.essi.ingestor.annals;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.FileReader;
 import java.io.Reader;
 import java.math.BigDecimal;
@@ -33,6 +34,7 @@ import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -48,6 +50,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Stream;
 
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVRecord;
@@ -205,12 +208,18 @@ public class AnnalsIngestor {
 	this.observationFiles = new ArrayList<File>();
 	if (files != null) {
 	    for (File file : files) {
+		if (file.getName().startsWith(".")) {
+		    continue; // skip hidden folders
+		}
 		if (file.isDirectory()) {
 		    File[] childrenFiles = file.listFiles();
 		    if (childrenFiles == null) {
 			continue;
 		    }
 		    for (File childFile : childrenFiles) {
+			if (childFile.getName().startsWith(".") || !childFile.isFile()) {
+			    continue; // skip hidden files (e.g. editor swap files) and subfolders
+			}
 			String childName = childFile.getName().toLowerCase();
 			if (childName.contains("osservazioni")) {
 			    observationFiles.add(childFile);
@@ -565,6 +574,16 @@ public class AnnalsIngestor {
 	client.patchThing(thing.getId(), thing);
     }
 
+    /**
+     * Builds the error raised when a station listed in STAZIONI has no entry in SERIE_TEMPORALI, reporting the file
+     * and line of the station so the data can be fixed.
+     */
+    private IllegalStateException missingTimeSeries(String compartment, String basin, String station) {
+	String key = stations.getSuperKey(new String[] { compartment.trim(), basin.trim(), station.trim() });
+	return new IllegalStateException("No time series (SERIE_TEMPORALI) found for station COMPARTIMENTO=" + compartment
+		+ ", ALIAS_BACINO=" + basin + ", ALIAS_STAZIONE=" + station + " defined in " + stations.describeLocation(key));
+    }
+
     private Thing ingestThing(String compartment, String basin, String station) throws Exception {
 
 	Thing thing = getThing(compartment, basin, station);
@@ -606,6 +625,9 @@ public class AnnalsIngestor {
 
 	List<Datastream> datastreams = new ArrayList<Datastream>();
 	Set<String> observedProps = timeSeries.getObservedProperties(compartment, basin, station);
+	if (observedProps == null) {
+	    throw missingTimeSeries(compartment, basin, station);
+	}
 
 	for (String observedProperty : observedProps) {
 	    String version = timeSeries.getVersion(compartment, basin, station, observedProperty);
@@ -786,10 +808,13 @@ public class AnnalsIngestor {
      * Map all Yearbooks data to STA folder structure.
      */
     private void mapToStaFolder() throws Exception {
-	Path staRoot = Paths.get(localFolder, "sta");
-	AnnalsToStaFolderWriter writer = new AnnalsToStaFolderWriter(staRoot, maxObservationsPerBatch);
+	Path staRoot = Paths.get(localFolder, STA_DIR);
+	// The STA folder is rebuilt from scratch on every run: mapping writes into a staging folder that replaces
+	// the current one only when mapping completes, so a failed run leaves the previous STA folder untouched.
+	Path stagingRoot = prepareStagingFolder(staRoot);
+	AnnalsToStaFolderWriter writer = new AnnalsToStaFolderWriter(stagingRoot, maxObservationsPerBatch);
 
-	System.out.println("Mapping Yearbooks data to STA folder: " + staRoot);
+	System.out.println("Mapping Yearbooks data to STA folder: " + staRoot + " (staging in " + stagingRoot + ")");
 	System.out.println("  Observations per batch file: " + maxObservationsPerBatch);
 
 	// Create sensors map (instrumentClass -> Sensor)
@@ -860,6 +885,9 @@ public class AnnalsIngestor {
 
 	    // Map datastreams for this thing
 	    Set<String> observedProps = timeSeries.getObservedProperties(compartment, basin, station);
+	    if (observedProps == null) {
+		throw missingTimeSeries(compartment, basin, station);
+	    }
 	    for (String observedProperty : observedProps) {
 		String datastreamId = generateDatastreamId(compartment, basin, station, observedProperty);
 		if (!writer.datastreamExists(thingId, datastreamId) && !mappedDatastreams.contains(datastreamId)) {
@@ -992,7 +1020,67 @@ public class AnnalsIngestor {
 	// Flush remaining buffered observations to batch files
 	writer.flushAllObservations();
 
+	publishStagingFolder(stagingRoot, staRoot);
+
 	System.out.println("Mapping finished. Total observations mapped: " + totalObservations);
+    }
+
+    private static final String STA_DIR = "sta";
+    private static final String STA_STAGING_SUFFIX = ".tmp";
+    private static final String STA_PREVIOUS_SUFFIX = ".old";
+
+    /**
+     * Returns an empty staging folder next to the STA folder, removing leftovers of interrupted runs. If a previous
+     * run was interrupted while swapping folders (STA folder missing, previous copy still present), the previous copy
+     * is restored first.
+     */
+    private static Path prepareStagingFolder(Path staRoot) throws IOException {
+	Path staging = siblingFolder(staRoot, STA_STAGING_SUFFIX);
+	Path previous = siblingFolder(staRoot, STA_PREVIOUS_SUFFIX);
+	if (Files.exists(previous)) {
+	    if (Files.exists(staRoot)) {
+		deleteRecursively(previous);
+	    } else {
+		System.out.println("Restoring STA folder left by an interrupted run: " + previous);
+		Files.move(previous, staRoot);
+	    }
+	}
+	if (Files.exists(staging)) {
+	    System.out.println("Removing leftover STA staging folder: " + staging);
+	    deleteRecursively(staging);
+	}
+	Files.createDirectories(staging);
+	return staging;
+    }
+
+    /**
+     * Replaces the STA folder with the completed staging folder.
+     */
+    private static void publishStagingFolder(Path staging, Path staRoot) throws IOException {
+	Path previous = siblingFolder(staRoot, STA_PREVIOUS_SUFFIX);
+	if (Files.exists(staRoot)) {
+	    Files.move(staRoot, previous);
+	}
+	Files.move(staging, staRoot);
+	if (Files.exists(previous)) {
+	    deleteRecursively(previous);
+	}
+	System.out.println("STA folder replaced: " + staRoot);
+    }
+
+    private static Path siblingFolder(Path folder, String suffix) {
+	return folder.resolveSibling(folder.getFileName().toString() + suffix);
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+	if (!Files.exists(root)) {
+	    return;
+	}
+	try (Stream<Path> paths = Files.walk(root)) {
+	    for (Path p : (Iterable<Path>) paths.sorted(Comparator.reverseOrder())::iterator) {
+		Files.delete(p);
+	    }
+	}
     }
 
     private Thing createThing(String compartment, String basin, String station) {
@@ -1153,8 +1241,9 @@ public class AnnalsIngestor {
 	// - NONE: no duplicate handling (may create duplicates)
 	// - DELETE_BEFORE_UPLOAD: delete existing Thing, Location, Datastream, Sensor, ObservedProperty and Observations, then upload again
 	// - DETERMINISTIC_ID: only use deterministic IDs (no delete)
+	// - OVERWRITE: deterministic IDs, plus in-place PATCH of changed metadata and observation values (no delete, default)
 	ObservationUploadStrategy uploadStrategy = getUploadStrategyEnv("ANNALS_UPLOAD_STRATEGY",
-		ObservationUploadStrategy.DETERMINISTIC_ID);
+		ObservationUploadStrategy.OVERWRITE);
 
 	// Enable gzip compression for HTTP requests/responses (requires server support)
 	// Set to true if your FROST server supports Content-Encoding: gzip for request bodies

@@ -24,7 +24,7 @@ Maven project for ingesting Yearbooks (ISPRA) hydrological data into a FROST Ser
 
 ## Data layout
 
-Raw downloads live in `data/` (ZIP archives plus shared reference CSV files at the root). The prepare step writes extracted and sorted CSV files to `data/processed/`. Mapping writes STA JSON to `data/processed/sta/`.
+Raw downloads live in `data/` (ZIP archives plus shared reference CSV files at the root). The prepare step writes extracted and sorted CSV files to `data/processed/`. Mapping writes STA JSON to `data/processed/sta/`, rebuilding it from scratch on every run so new, changed and removed stations, time series and observations are always reflected. The new folder is written to `data/processed/sta.tmp/` and replaces `sta/` only when mapping succeeds; if mapping fails, the previous `sta/` is kept.
 
 | Path | Used by |
 |------|---------|
@@ -111,7 +111,7 @@ Environment variables:
 | `ANNALS_PREPARE` | Extract ZIPs and sort CSVs (default: `false`; use prepare compose instead) |
 | `ANNALS_MAP` | Map CSV → STA folder (default: `false`; use prepare compose instead) |
 | `ANNALS_UPLOAD` | Upload STA data to FROST (default: `true`) |
-| `ANNALS_UPLOAD_STRATEGY` | `NONE`, `DELETE_BEFORE_UPLOAD` (delete Thing, Location, Datastream, Sensor, ObservedProperty, and Observations, then upload again), `DETERMINISTIC_ID` (default: `DETERMINISTIC_ID`) |
+| `ANNALS_UPLOAD_STRATEGY` | `NONE`, `DELETE_BEFORE_UPLOAD` (delete Thing, Location, Datastream, Sensor, ObservedProperty, and Observations, then upload again), `DETERMINISTIC_ID` (insert new entities and observations, keep existing ones as they are), `OVERWRITE` (like `DETERMINISTIC_ID`, but also PATCH changed metadata and observation values in place, with no deletes and no downtime) (default: `OVERWRITE`) |
 | `ANNALS_UPLOAD_PARALLELISM` | Parallel datastream observation uploads (default: `16` in Docker Hub / compose; Java fallback `8`) |
 | `ANNALS_BATCH_UPLOAD_TIMEOUT_MINUTES` | End-to-end timeout per `$batch` POST, including FROST processing time (default: `120`) |
 | `ANNALS_BATCH_VERIFY_TIMEOUT_SECONDS` | Max wait while polling observation count after a batch POST (default: `600`) |
@@ -152,7 +152,7 @@ docker run --rm \
 | `FROST_BASE_URL` | Full SensorThings root (**required** for upload; must include `/FROST-Server/v1.1/`) |
 | `ANNALS_MAX_OBSERVATIONS_PER_BATCH` | Observations per `$batch` (default: `1000`) |
 | `ANNALS_UPLOAD_PARALLELISM` | Concurrent datastream upload threads (default: `16`) |
-| `ANNALS_UPLOAD_STRATEGY` | `NONE`, `DELETE_BEFORE_UPLOAD` (delete Thing, Location, Datastream, Sensor, ObservedProperty, and Observations, then upload again), `DETERMINISTIC_ID` (default: `DETERMINISTIC_ID`) |
+| `ANNALS_UPLOAD_STRATEGY` | `NONE`, `DELETE_BEFORE_UPLOAD` (delete Thing, Location, Datastream, Sensor, ObservedProperty, and Observations, then upload again), `DETERMINISTIC_ID` (insert new entities and observations, keep existing ones as they are), `OVERWRITE` (like `DETERMINISTIC_ID`, but also PATCH changed metadata and observation values in place, with no deletes and no downtime) (default: `OVERWRITE`) |
 | `ANNALS_FAST` | Stop after ~1000 observations (smoke test) |
 | `ANNALS_DATA_REPO` / `ANNALS_DATA_REF` | Git source when `/data` is empty (default: this repo @ `main`) |
 | `ANNALS_DATA_URL` | Optional direct archive URL (Zenodo / release tarball) instead of git |

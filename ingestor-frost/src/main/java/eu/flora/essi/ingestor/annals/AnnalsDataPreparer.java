@@ -224,6 +224,14 @@ public final class AnnalsDataPreparer {
 	    PrepareResult result) throws IOException {
 	Files.walkFileTree(processedRoot, new SimpleFileVisitor<Path>() {
 	    @Override
+	    public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
+		if (!dir.equals(processedRoot) && isHidden(dir.getFileName().toString())) {
+		    return FileVisitResult.SKIP_SUBTREE;
+		}
+		return FileVisitResult.CONTINUE;
+	    }
+
+	    @Override
 	    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
 		if (isObservationCsv(file) && (forceOverwrite || extractedOutputs.contains(file))
 			&& sortObservationCsv(file)) {
@@ -595,6 +603,13 @@ public final class AnnalsDataPreparer {
 	return name.startsWith("OSSERVAZIONI") && name.endsWith(".CSV");
     }
 
+    /**
+     * Hidden files and folders (e.g. editor swap files such as {@code .STAZIONI.csv.swp}) are never input data.
+     */
+    private static boolean isHidden(String name) {
+	return name.startsWith(".");
+    }
+
     private static boolean isZip(Path path) {
 	return path.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".zip");
     }
@@ -606,7 +621,7 @@ public final class AnnalsDataPreparer {
 	Path relative = rawRoot.relativize(path);
 	for (int i = 0; i < relative.getNameCount(); i++) {
 	    String segment = relative.getName(i).toString();
-	    if (PROCESSED_DIR.equalsIgnoreCase(segment) || "sta".equalsIgnoreCase(segment)) {
+	    if (isHidden(segment) || PROCESSED_DIR.equalsIgnoreCase(segment) || "sta".equalsIgnoreCase(segment)) {
 		return true;
 	    }
 	}

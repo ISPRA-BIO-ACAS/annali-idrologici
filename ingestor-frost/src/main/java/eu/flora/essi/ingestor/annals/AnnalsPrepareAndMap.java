@@ -18,10 +18,16 @@
 package eu.flora.essi.ingestor.annals;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+import java.util.stream.Stream;
 
 import eu.flora.essi.ingestor.sta.ObservationUploadStrategy;
 
@@ -73,6 +79,10 @@ public final class AnnalsPrepareAndMap {
 	    System.exit(1);
 	}
 
+	if (!checkWritable(rawDataFolder, processedDataFolder)) {
+	    System.exit(1);
+	}
+
 	if (doPrepare) {
 	    AnnalsIngestor.prepare(rawDataFolder.toFile(), prepareForce);
 	}
@@ -102,6 +112,79 @@ public final class AnnalsPrepareAndMap {
 		overallDuration.toMillisPart());
 	System.out.println("=== Yearbooks prepare/map ended at " + overallEnd + " ===");
 	System.out.println("=== Yearbooks prepare/map duration: " + humanDuration + " (HH:mm:ss.SSS) ===");
+    }
+
+    private static final int MAX_REPORTED_NOT_WRITABLE = 5;
+
+    /**
+     * Checks that this process can write the processed folder and everything in it (or create it), so that a run
+     * as a non-root user over files created by an earlier run as root fails early with a clear explanation instead
+     * of an AccessDeniedException in the middle of preparation or mapping.
+     */
+    private static boolean checkWritable(Path rawDataFolder, Path processedDataFolder) throws IOException {
+	Path folderToCreateIn = Files.exists(processedDataFolder) ? null : rawDataFolder;
+	List<Path> notWritable = new ArrayList<>();
+	long notWritableCount = 0;
+	if (folderToCreateIn != null) {
+	    if (Files.exists(folderToCreateIn) && !Files.isWritable(folderToCreateIn)) {
+		notWritable.add(folderToCreateIn);
+		notWritableCount++;
+	    }
+	} else {
+	    try (Stream<Path> paths = Files.walk(processedDataFolder)) {
+		Iterator<Path> it = paths.iterator();
+		while (it.hasNext()) {
+		    Path p = it.next();
+		    if (!Files.isWritable(p)) {
+			notWritableCount++;
+			if (notWritable.size() < MAX_REPORTED_NOT_WRITABLE) {
+			    notWritable.add(p);
+			}
+		    }
+		}
+	    }
+	}
+	if (notWritableCount == 0) {
+	    return true;
+	}
+	System.err.println("ERROR: " + notWritableCount + " file(s)/folder(s) cannot be written by this process (user "
+		+ currentUser() + "), e.g.:");
+	for (Path p : notWritable) {
+	    String owner;
+	    try {
+		owner = Files.getOwner(p).getName();
+	    } catch (IOException | UnsupportedOperationException e) {
+		owner = "?";
+	    }
+	    System.err.println("  " + p + " (owner: " + owner + ")");
+	}
+	System.err.println("They were probably created by an earlier run as root. Hand them over once to the user the"
+		+ " container runs as (ANNALS_UID/ANNALS_GID, default 1000:1000), running on the host, in the repository folder:");
+	System.err.println("  sudo chown -R \"$(id -u):$(id -g)\" data");
+	return false;
+    }
+
+    /**
+     * @return "uid:gid" of this process (Linux), falling back to the Java user name
+     */
+    private static String currentUser() {
+	try {
+	    String uid = null;
+	    String gid = null;
+	    for (String line : Files.readAllLines(Paths.get("/proc/self/status"))) {
+		if (line.startsWith("Uid:")) {
+		    uid = line.substring(4).trim().split("\\s+")[0];
+		} else if (line.startsWith("Gid:")) {
+		    gid = line.substring(4).trim().split("\\s+")[0];
+		}
+	    }
+	    if (uid != null && gid != null) {
+		return uid + ":" + gid;
+	    }
+	} catch (IOException | RuntimeException e) {
+	    // not Linux: fall back below
+	}
+	return System.getProperty("user.name");
     }
 
     private static boolean getBooleanEnv(String name, boolean defaultValue) {
