@@ -1,4 +1,4 @@
-hydroserverpy>=1.2
+hydroserverpy==1.12.3
 pandas
 pytz
 requests
