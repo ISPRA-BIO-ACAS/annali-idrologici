@@ -122,6 +122,16 @@ class AnnaliIngestor:
         self._series_temporali_metadata: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
         self._grandezza_sample_medium: Dict[str, str] = {}
         self._skos_client = SkosClient()
+        # Things already on the server, keyed by sampling_feature_code (loaded once per run, all pages)
+        self._things_by_code: Optional[Dict[str, Any]] = None
+        # Datastreams resolved in this run, keyed by (site uid, datastream name)
+        self._datastreams: Dict[Tuple[str, str], Any] = {}
+        # Run summary
+        self._stats: Dict[str, int] = {
+            "things_created": 0, "things_updated": 0,
+            "datastreams_created": 0, "datastreams_updated": 0,
+            "observation_loads": 0, "observation_load_failures": 0,
+        }
 
     # -------------------- Public API --------------------
     def ensure_workspace(self, name: str) -> str:
@@ -304,8 +314,15 @@ class AnnaliIngestor:
                         if fast:
                             obs_df = obs_df.head(10)
                         try:
-                            datastream.load_observations(obs_df)
+                            # "replace": HydroServer deletes this datastream's observations between the first and
+                            # last phenomenon_time of obs_df, then inserts obs_df, in one transaction. Re-runs thus
+                            # overwrite changed values, add new ones and drop removed ones within that window.
+                            # Safe across chunks because the prepared CSVs are sorted by series, then date, so the
+                            # windows of one datastream never overlap.
+                            datastream.load_observations(obs_df, mode="replace")
+                            self._stats["observation_loads"] += 1
                         except Exception:
+                            self._stats["observation_load_failures"] += 1
                             logging.exception(
                                 "Failed to load observations for %s site=%s grandezza=%s; continuing",
                                 data_path.name,
@@ -314,6 +331,8 @@ class AnnaliIngestor:
                             )
                 if fast:
                     break; # only first chunk if fast
+
+        logging.info("Ingestion summary: %s", ", ".join(f"{k}={v}" for k, v in self._stats.items()))
 
     # -------------------- Load lookups --------------------
     def _load_coordinates(self) -> Dict[SiteKey, Tuple[float, float, Optional[float]]]:
@@ -579,7 +598,7 @@ class AnnaliIngestor:
         if self._processing_level_uid:
             return self._processing_level_uid
         # try find existing 'Raw'
-        for pl in self.api.processinglevels.list(workspace=workspace_uid).items:
+        for pl in self.api.processinglevels.list(workspace=workspace_uid, fetch_all=True).items:
             if getattr(pl, "definition", "").lower() == "raw" or getattr(pl, "code", None) == "0":
                 self._processing_level_uid = str(pl.uid)
                 return self._processing_level_uid
@@ -593,6 +612,83 @@ class AnnaliIngestor:
         self._processing_level_uid = str(pl.uid)
         return self._processing_level_uid
 
+    # Tag keys this ingestor writes on Things; on re-runs, stale ones are removed (others are left alone)
+    MANAGED_TAG_KEYS = {
+        "annals_table", "annals_page", "annals_part", "watershed", "district", "sensor_type",
+        "territory_of_origin", "data_source", "licence", "funding", "disclaimer",
+    }
+
+    @classmethod
+    def _is_managed_tag(cls, key: str) -> bool:
+        return key in cls.MANAGED_TAG_KEYS or key.startswith("organization_")
+
+    @staticmethod
+    def _apply_changes(entity: Any, values: Dict[str, Any], label: str) -> bool:
+        """Set the given fields on an existing HydroServer entity and save it if anything differs.
+
+        Returns True when the entity was updated. Failures are logged and do not stop the ingestion.
+        """
+        for field, value in values.items():
+            if getattr(entity, field, None) != value:
+                try:
+                    # hydroserverpy models validate on assignment; skip values they reject
+                    setattr(entity, field, value)
+                except Exception as exc:
+                    logging.warning("Not updating %s of %s to %r: %s", field, label, value, exc)
+        changes = sorted(entity.unsaved_changes)
+        if not changes:
+            return False
+        try:
+            entity.save()
+        except Exception:
+            logging.exception("Failed to update %s (fields: %s)", label, ", ".join(changes))
+            return False
+        logging.info("Updated %s (fields: %s)", label, ", ".join(changes))
+        return True
+
+    def _sync_tags(self, thing: Any, desired: Dict[str, str], label: str) -> bool:
+        """Make the ingestor-managed tags of a Thing match ``desired``. Returns True when any tag changed."""
+        changed = False
+        current = dict(thing.tags or {})
+        for tag_key, tag_value in desired.items():
+            try:
+                if tag_key not in current:
+                    thing.add_tag(tag_key, tag_value)
+                    changed = True
+                elif current[tag_key] != tag_value:
+                    thing.update_tag(tag_key, tag_value)
+                    changed = True
+            except Exception:
+                logging.warning("Failed setting tag %s on site %s", tag_key, label, exc_info=True)
+        for tag_key in current:
+            if tag_key not in desired and self._is_managed_tag(tag_key):
+                try:
+                    thing.delete_tag(tag_key)
+                    changed = True
+                except Exception:
+                    logging.warning("Failed removing stale tag %s from site %s", tag_key, label, exc_info=True)
+        return changed
+
+    def _get_things_by_code(self, workspace_uid: str) -> Dict[str, Any]:
+        """All Things of the workspace keyed by sampling_feature_code, fetched once (all pages).
+
+        The API has no sampling_feature_code filter and lists 100 items per page by default, so scanning only
+        the first page would miss existing stations and create duplicates on re-runs.
+        """
+        if self._things_by_code is None:
+            things = self.api.things.list(workspace=workspace_uid, fetch_all=True).items
+            self._things_by_code = {}
+            for thing in things:
+                if thing.sampling_feature_code in self._things_by_code:
+                    logging.warning(
+                        "Duplicate site with sampling_feature_code %s (uid %s); using the first one",
+                        thing.sampling_feature_code, thing.uid,
+                    )
+                    continue
+                self._things_by_code[thing.sampling_feature_code] = thing
+            logging.info("Found %d existing site(s) in workspace", len(self._things_by_code))
+        return self._things_by_code
+
     def _ensure_site(self, workspace_uid: str, key: SiteKey, coords: Dict[SiteKey, Tuple[float, float, Optional[float]]], strata: Dict[SiteKey, pd.Series], compartimenti: pd.DataFrame, ruoli: pd.DataFrame, metadato_dati: pd.DataFrame, grandezza: str, strumento: pd.DataFrame) -> str:
         if key in self._sites:
             return self._sites[key]
@@ -602,12 +698,7 @@ class AnnaliIngestor:
             lat, lon, elevation = coords[key]
 
         name = key.station_alias
-
-        # try list and find by code
-        for thing in self.api.things.list(workspace=workspace_uid).items:
-            if thing.sampling_feature_code == f"{key.compartimento}-{key.basin_alias}-{key.station_alias}":
-                self._sites[key] = str(thing.uid)
-                return self._sites[key]
+        code = f"{key.compartimento}-{key.basin_alias}-{key.station_alias}"
 
         elevation_value = None
         disclaimer = "WARNING: These data may be provisional and subject to revision."
@@ -625,12 +716,11 @@ class AnnaliIngestor:
         if not row_match.empty and "NOME_COMPARTIMENTO" in row_match.columns:
             compartimento = str(row_match.iloc[0]["NOME_COMPARTIMENTO"])
 
-        thing_kwargs = {
-            "workspace": workspace_uid,
+        thing_fields = {
             "name": name,
             "description": f"Compartimento: {compartimento}, bacino: {key.basin_alias}, stazione: {key.station_alias}",
             "sampling_feature_type": "Site",
-            "sampling_feature_code": f"{key.compartimento}-{key.basin_alias}-{key.station_alias}",
+            "sampling_feature_code": code,
             "site_type": "Hydrology",
             "latitude": lat,
             "longitude": lon,
@@ -641,136 +731,138 @@ class AnnaliIngestor:
             "data_disclaimer": disclaimer,
             "is_private": False,
         }
-        logging.info(
-            "Creating site (Thing): name=%s workspace=%s",
-            name, workspace_uid,
-        )
-        logging.debug("things.create request keyword names: %s", list(thing_kwargs.keys()))
         try:
-            new_site = self.api.things.create(**thing_kwargs)
+            tags = self._site_tags(key, strata, compartimento, ruoli, strumento)
         except Exception:
-            logging.error(
-                "things.create failed. Request keyword names sent: %s",
-                list(thing_kwargs.keys()),
+            # Non-fatal; continue even if tags cannot be computed
+            logging.warning("Failed computing tags for site %s", name, exc_info=True)
+            tags = {}
+
+        things_by_code = self._get_things_by_code(workspace_uid)
+        thing = things_by_code.get(code)
+        if thing is not None:
+            updated = self._apply_changes(thing, thing_fields, f"site {code}")
+            if self._sync_tags(thing, tags, code) or updated:
+                self._stats["things_updated"] += 1
+        else:
+            logging.info(
+                "Creating site (Thing): name=%s workspace=%s",
+                name, workspace_uid,
             )
-            raise
-        # Add custom properties (tags) from station anagraphics if available
-        try:
-
-            if key in strata:
-                row = strata[key]                     
-                if hasattr(row, "Tabella_Ordine") and pd.notna(row.Tabella_Ordine):
-                    # Handle set of values - concatenate with comma
-                    if isinstance(row.Tabella_Ordine, set):
-                        values = sorted([str(v) for v in row.Tabella_Ordine if pd.notna(v)])
-                        if values:
-                            tag = ",".join(values)[:255]
-                            new_site.add_tag("annals_table", tag)
-                    else:
-                        new_site.add_tag("annals_table", str(row.Tabella_Ordine)[:255])
-                if hasattr(row, "Pagina") and pd.notna(row.Pagina):
-                    # Handle set of values - concatenate with comma
-                    if isinstance(row.Pagina, set):
-                        values = sorted([str(v) for v in row.Pagina if pd.notna(v)])
-                        if values:
-                            new_site.add_tag("annals_page", ",".join(values)[:255])
-                    else:
-                        new_site.add_tag("annals_page", str(row.Pagina)[:255])
-                if hasattr(row, "Parte_Annale") and pd.notna(row.Parte_Annale):
-                    # Handle set of values - concatenate with comma
-                    if isinstance(row.Parte_Annale, set):
-                        values = sorted([str(v) for v in row.Parte_Annale if pd.notna(v)])
-                        if values:
-                            new_site.add_tag("annals_part", ",".join(values)[:255])
-                    else:
-                        new_site.add_tag("annals_part", str(row.Parte_Annale)[:255])
-                if hasattr(row, "Editor_Organization") and pd.notna(row.Editor_Organization):
-                    if isinstance(row.Editor_Organization, set):
-                        enti_to_process = row.Editor_Organization
-                    else:
-                        enti_to_process = [row.Editor_Organization]
-
-                    i = 0;
-
-                    for ente in enti_to_process:
-                        i+=1
-                        sigla_ente, editor_name = ente
-                        if sigla_ente is not None and ruoli is not None and not ruoli.empty and "SIGLA_ENTE_COMPILATORE" in ruoli.columns:
-                            match = ruoli.loc[ruoli["SIGLA_ENTE_COMPILATORE"] == sigla_ente]
-                            org_label = None
-                            roles = []
-                            email = None
-                            if not match.empty:
-                                m = match.iloc[0]
-                                if "NOME_ENTE_COMPILATORE" in match.columns and pd.notna(m.get("NOME_ENTE_COMPILATORE", None)):
-                                    org_label = str(m["NOME_ENTE_COMPILATORE"])
-                                if "Ruolo" in match.columns and pd.notna(m.get("Ruolo", None)):
-                                    roles = str(m["Ruolo"]).split(",")
-                                if "EmailpuntoContatto" in match.columns and pd.notna(m.get("EmailpuntoContatto", None)):
-                                    email = str(m["EmailpuntoContatto"])
-
-                            orgValue = "name: " + org_label
-                            if email is not None:
-                                orgValue += ", email: " + email 
-                            if editor_name is not None:
-                                orgValue += ", individual: " + editor_name
-                            if roles:
-                                for role in roles:
-                                    orgValue += (", role: " + role)                                
-                            new_site.add_tag(("organization_"+str(i)), orgValue[:255])
-                            
-                    
-                new_site.add_tag("watershed", str(key.basin_alias)[:255])
-                if compartimento is not None:
-                    new_site.add_tag("district", compartimento[:255])
-                sensor_types = []
-                for sensor_code in row.Sensori:
-                    sensor_match = strumento.loc[strumento["TIPO_STRUMENTO_ANNALE"] == sensor_code]
-                    if not sensor_match.empty and "Descrizione_TIPO_STRUMENTO_ANNALE" in sensor_match.columns:
-                        description = str(sensor_match.iloc[0]["Descrizione_TIPO_STRUMENTO_ANNALE"]) or sensor_code
-                        sensor_types.append(description)
-                
-                if sensor_types:
-                    new_site.add_tag("sensor_type", ",".join(sensor_types)[:255])
-                # Add GENERAL_METADATA site-level tags (global metadata in v2)
-                try:
-                    if metadato_dati is not None and not metadato_dati.empty:                        
-                        if "TerritoryName" in metadato_dati.columns and pd.notna(self.md.get("TerritoryName", None)):
-                            new_site.add_tag("territory_of_origin", str(self.md["TerritoryName"])[:255])
-                        if "DataSource" in metadato_dati.columns and pd.notna(self.md.get("DataSource", None)):
-                            new_site.add_tag("data_source", str(self.md["DataSource"])[:255])
-                        if "licence" in metadato_dati.columns and pd.notna(self.md.get("licence", None)):
-                            new_site.add_tag("licence", str(self.md["licence"])[:255])
-                        if "Funding" in metadato_dati.columns and pd.notna(self.md.get("Funding", None)):
-                            new_site.add_tag("funding", str(self.md["Funding"])[:255])
-                        if "Disclaimer" in metadato_dati.columns and pd.notna(self.md.get("Disclaimer", None)):
-                            new_site.add_tag("disclaimer", str(self.md["Disclaimer"])[:255])
-                except Exception:
-                    logging.warning("Failed adding GENERAL_METADATA tags for site %s", name, exc_info=True)
-
-        except Exception:
-            # Non-fatal; continue even if tag addition fails
-            logging.warning("Failed adding tags to site %s", name, exc_info=True)
-        self._sites[key] = str(new_site.uid)
+            logging.debug("things.create request keyword names: %s", list(thing_fields.keys()))
+            try:
+                thing = self.api.things.create(workspace=workspace_uid, **thing_fields)
+            except Exception:
+                logging.error(
+                    "things.create failed. Request keyword names sent: %s",
+                    list(thing_fields.keys()),
+                )
+                raise
+            things_by_code[code] = thing
+            self._stats["things_created"] += 1
+            self._sync_tags(thing, tags, code)
+        self._sites[key] = str(thing.uid)
         return self._sites[key]
 
-    def _ensure_sensor(self, workspace_uid: str, instrument_code: str, tipo_strumento: pd.DataFrame) -> str:        
+    def _site_tags(self, key: SiteKey, strata: Dict[SiteKey, pd.Series], compartimento: Optional[str], ruoli: pd.DataFrame, strumento: pd.DataFrame) -> Dict[str, str]:
+        """Custom properties (tags) of a site, from station anagraphics and GENERAL_METADATA."""
+        tags: Dict[str, str] = {}
+        if key not in strata:
+            return tags
+        row = strata[key]
+
+        def joined(values: Any) -> Optional[str]:
+            if isinstance(values, set):
+                items = sorted([str(v) for v in values if pd.notna(v)])
+                return ",".join(items)[:255] if items else None
+            if pd.notna(values):
+                return str(values)[:255]
+            return None
+
+        for attr, tag_key in (("Tabella_Ordine", "annals_table"), ("Pagina", "annals_page"), ("Parte_Annale", "annals_part")):
+            if hasattr(row, attr):
+                value = joined(getattr(row, attr))
+                if value:
+                    tags[tag_key] = value
+
+        if hasattr(row, "Editor_Organization"):
+            enti = row.Editor_Organization if isinstance(row.Editor_Organization, set) else [row.Editor_Organization]
+            # Sorted so that organization_N numbering is stable across runs
+            enti = sorted(enti, key=lambda e: (str(e[0]), str(e[1])))
+            i = 0
+            for sigla_ente, editor_name in enti:
+                i += 1
+                if sigla_ente is None or ruoli is None or ruoli.empty or "SIGLA_ENTE_COMPILATORE" not in ruoli.columns:
+                    continue
+                match = ruoli.loc[ruoli["SIGLA_ENTE_COMPILATORE"] == sigla_ente]
+                org_label = None
+                roles = []
+                email = None
+                if not match.empty:
+                    m = match.iloc[0]
+                    if "NOME_ENTE_COMPILATORE" in match.columns and pd.notna(m.get("NOME_ENTE_COMPILATORE", None)):
+                        org_label = str(m["NOME_ENTE_COMPILATORE"])
+                    if "Ruolo" in match.columns and pd.notna(m.get("Ruolo", None)):
+                        roles = str(m["Ruolo"]).split(",")
+                    if "EmailpuntoContatto" in match.columns and pd.notna(m.get("EmailpuntoContatto", None)):
+                        email = str(m["EmailpuntoContatto"])
+
+                org_value = "name: " + (org_label or str(sigla_ente))
+                if email is not None:
+                    org_value += ", email: " + email
+                if editor_name is not None:
+                    org_value += ", individual: " + editor_name
+                for role in roles:
+                    org_value += ", role: " + role
+                tags["organization_" + str(i)] = org_value[:255]
+
+        tags["watershed"] = str(key.basin_alias)[:255]
+        if compartimento is not None:
+            tags["district"] = compartimento[:255]
+
+        sensor_types = []
+        for sensor_code in sorted(row.Sensori):
+            sensor_match = strumento.loc[strumento["TIPO_STRUMENTO_ANNALE"] == sensor_code]
+            if not sensor_match.empty and "Descrizione_TIPO_STRUMENTO_ANNALE" in sensor_match.columns:
+                description = str(sensor_match.iloc[0]["Descrizione_TIPO_STRUMENTO_ANNALE"]) or sensor_code
+                sensor_types.append(description)
+        if sensor_types:
+            tags["sensor_type"] = ",".join(sensor_types)[:255]
+
+        # GENERAL_METADATA site-level tags (global metadata in v2)
+        for column, tag_key in (
+            ("TerritoryName", "territory_of_origin"),
+            ("DataSource", "data_source"),
+            ("licence", "licence"),
+            ("Funding", "funding"),
+            ("Disclaimer", "disclaimer"),
+        ):
+            value = self.md.get(column, None)
+            if value is not None and pd.notna(value):
+                tags[tag_key] = str(value)[:255]
+        return tags
+
+    def _ensure_sensor(self, workspace_uid: str, instrument_code: str, tipo_strumento: pd.DataFrame) -> str:
 
         cache_key = instrument_code
         if cache_key in self._sensors:
             return self._sensors[cache_key]
-
-        # Try to find existing sensor by name (instrument code)
-        for sensor in self.api.sensors.list(workspace=workspace_uid).items:
-            if sensor.name == instrument_code:
-                self._sensors[cache_key] = str(sensor.uid)
-                return self._sensors[cache_key]
 
         # Lookup description from the instrument class table
         description = instrument_code
         row_match = tipo_strumento.loc[tipo_strumento["SIGLA_STRUMENTO"] == instrument_code]
         if not row_match.empty and "CATEGORIA_STRUMENTO" in row_match.columns:
             description = str(row_match.iloc[0]["CATEGORIA_STRUMENTO"]) or instrument_code
+
+        # Sensors are identified by method_code (the instrument code); their name is the description.
+        # Older runs looked them up by name == instrument code, which never matched and created a new sensor
+        # (and thus new datastreams) on every run.
+        sensors = self.api.sensors.list(workspace=workspace_uid, fetch_all=True).items
+        for sensor in sensors:
+            if getattr(sensor, "method_code", None) == instrument_code:
+                self._apply_changes(sensor, {"name": description, "description": description}, f"sensor {instrument_code}")
+                self._sensors[cache_key] = str(sensor.uid)
+                return self._sensors[cache_key]
 
         new_sensor = self.api.sensors.create(
             name=description,
@@ -792,19 +884,24 @@ class AnnaliIngestor:
             return self._observed_properties[grandezza]
         # find description from v2 schema
         row = tipo_grandezza.loc[tipo_grandezza["GRANDEZZA"] == grandezza]
-        description = None
         tipo = None
-        if not row.empty:            
+        if not row.empty:
             tipo = str(row.iloc[0]["TIPO_GRANDEZZA"]) if "TIPO_GRANDEZZA" in row.columns else None
         # tipo is a WMO URI
         tipo_label = None
         if tipo and isinstance(tipo, str) and tipo.startswith("http"):
             tipo_label = self._skos_client.get_pref_label(tipo)
         # tipo_label is the label of the WMO URI
-        for op in self.api.observedproperties.list(workspace=workspace_uid).items:
+        for op in self.api.observedproperties.list(workspace=workspace_uid, fetch_all=True).items:
             if op.code == tipo:
-                self._observed_properties[tipo] = str(op.uid)
-                return self._observed_properties[tipo]
+                if tipo_label:
+                    self._apply_changes(
+                        op,
+                        {"name": tipo_label, "definition": tipo_label, "description": tipo_label},
+                        f"observed property {tipo}",
+                    )
+                self._observed_properties[grandezza] = str(op.uid)
+                return self._observed_properties[grandezza]
         new_op = self.api.observedproperties.create(
             name=tipo_label,
             definition=tipo_label,
@@ -826,8 +923,9 @@ class AnnaliIngestor:
             symbol = udm_code
             definition = name
         # try existing
-        for unit in self.api.units.list(workspace=workspace_uid).items:
+        for unit in self.api.units.list(workspace=workspace_uid, fetch_all=True).items:
             if unit.symbol == symbol:
+                self._apply_changes(unit, {"name": name, "definition": definition}, f"unit {symbol}")
                 self._units[udm_code] = str(unit.uid)
                 return self._units[udm_code]
         new_unit = self.api.units.create(
@@ -849,7 +947,7 @@ class AnnaliIngestor:
         processing_level_uid: str,
         unit_uid: str,
         grandezza: str,
-        grandezza_description: str,    
+        grandezza_description: str,
         tipo_grandezza: pd.DataFrame,
         udm: str,
         status: str,
@@ -859,17 +957,10 @@ class AnnaliIngestor:
     ):
         name = station_alias + " - " + grandezza_description
         name = name[:199]
-        # try existing for this site + property + unit
-        existing = self.api.datastreams.list(
-            workspace=workspace_uid,
-            thing=site_uid,
-            sensor=sensor_uid,
-            observed_property=observed_property_uid,
-            unit=unit_uid,
-        )
-        for ds in getattr(existing, "items", []):
-            if ds.name == name:
-                return ds
+        cache_key = (site_uid, name)
+        if cache_key in self._datastreams:
+            return self._datastreams[cache_key]
+
         defaults = self._get_series_temporali_defaults(
             compartimento=compartimento,
             station_alias=station_alias,
@@ -904,7 +995,8 @@ class AnnaliIngestor:
             if medium:
                 sampled_medium = medium
 
-        ds_kwargs = {
+        # Metadata the ingestor owns; applied on creation and refreshed on existing datastreams
+        metadata = {
             "name": name,
             "description": f"{grandezza_description}. Units of measure: {udm}",
             "observation_type": 'Field Observation',
@@ -914,21 +1006,43 @@ class AnnaliIngestor:
             "time_aggregation_interval": time_aggregation_interval,
             "status": status,
             "result_type": 'Timeseries',
+            "is_visible": True,
+            "is_private": False,
+            "time_aggregation_interval_unit": time_aggregation_interval_unit,
+            "intended_time_spacing": intended_time_spacing,
+            "intended_time_spacing_unit": intended_time_spacing_unit,
+        }
+
+        # Existing datastream for this site + property + unit with the same name. The sensor is not part of
+        # the lookup, so datastreams attached to a sensor created by an older run are still found (and relinked).
+        existing = self.api.datastreams.list(
+            workspace=workspace_uid,
+            thing=site_uid,
+            observed_property=observed_property_uid,
+            unit=unit_uid,
+            fetch_all=True,
+        )
+        for ds in getattr(existing, "items", []):
+            if ds.name == name:
+                ds.sensor = sensor_uid
+                ds.processing_level = processing_level_uid
+                if self._apply_changes(ds, metadata, f"datastream {name} ({site_uid})"):
+                    self._stats["datastreams_updated"] += 1
+                self._datastreams[cache_key] = ds
+                return ds
+
+        ds_kwargs = {
+            **metadata,
             "value_count": 0,
             "phenomenon_begin_time": None,
             "phenomenon_end_time": None,
             "result_begin_time": None,
             "result_end_time": None,
-            "is_visible": True,
-            "is_private": False,
             "thing": site_uid,
             "sensor": sensor_uid,
             "observed_property": observed_property_uid,
             "processing_level": processing_level_uid,
             "unit": unit_uid,
-            "time_aggregation_interval_unit": time_aggregation_interval_unit,
-            "intended_time_spacing": intended_time_spacing,
-            "intended_time_spacing_unit": intended_time_spacing_unit,
         }
         logging.info(
             "Creating datastream: name=%s site=%s observed_property=%s unit=%s",
@@ -937,7 +1051,6 @@ class AnnaliIngestor:
         logging.debug("datastreams.create request keyword names: %s", list(ds_kwargs.keys()))
         try:
             new_ds = self.api.datastreams.create(**ds_kwargs)
-            return new_ds
         except Exception:
             logging.exception(
                 "Failed to create datastream: name=%s site=%s sensor=%s observed_property=%s unit=%s",
@@ -948,6 +1061,9 @@ class AnnaliIngestor:
                 list(ds_kwargs.keys()),
             )
             raise
+        self._stats["datastreams_created"] += 1
+        self._datastreams[cache_key] = new_ds
+        return new_ds
 
     def _get_series_temporali_defaults(
         self,
@@ -1150,7 +1266,7 @@ class AnnaliIngestor:
             code = flag
             # Try find existing qualifier by code
             qualifier_uid = None
-            for q in self.api.resultqualifiers.list(workspace=workspace_uid).items:
+            for q in self.api.resultqualifiers.list(workspace=workspace_uid, fetch_all=True).items:
                 if getattr(q, "code", None) == code:
                     qualifier_uid = str(q.uid)
                     break
